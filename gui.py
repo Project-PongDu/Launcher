@@ -12,8 +12,6 @@ gui.py  —  퐁듀 런처 : 치지직 → 좀보이드 후원연동 (단일 창
     GameAdapter / ZomboidAdapter   : 게임별 출력(경로 탐지 + rewards.txt 기록). 게임 확장 포인트.
     DonationWorker                 : 코어. 스레드+asyncio로 Source 를 돌리고 Qt 시그널로 GUI에 전달.
     MainWindow                     : PyQt5 단일 창 UI.
-    게임 최적화 상태 표시            : 읽기 전용. 실제 적용/복원은 별도 exe(PZ Optimizer)가 하고,
-                                     런처는 그 도구가 남긴 상태 기록만 대조해 "풀림"을 알린다.
 
 공식 Open API (v4.0.0 — 비공식 채팅 WS → 공식 세션 + 인증 중개 서버 전환):
     인증        : OAuth2. 게이트에서 브라우저 로그인 → localhost 콜백으로 code 수신 →
@@ -73,7 +71,7 @@ from PyQt5.QtWidgets import (
 # 런처(클라이언트)에는 화이트리스트 검사 코드가 존재하지 않는다 — 우회할 표면 자체가 없음.
 
 
-VERSION = "v5.9.4"
+VERSION = "v5.10.0"
 
 # ── 치지직 공식 Open API 애플리케이션 정보 ─────────────────────────────────────
 # 치지직 개발자센터(developers.naver.com/chzzk)에서 앱 등록 후 발급값을 채운다.
@@ -1043,197 +1041,6 @@ def load_server_tiers():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-#  PZ 최적화 상태 (읽기 전용)
-#  - 최적화 적용/복원은 별도 exe "PZ Optimizer" 로 분리됐다 (GraalVM 교체 기능이 들어가며
-#    리소스가 수백 MB 로 커져 onefile 런처에 묶을 수 없게 됨 — 실행마다 %TEMP% 에 풀림).
-#  - 런처는 게임 폴더 puppet_opt_backup/pongdu_opt_state.json 만 읽어 현재 디스크와 대조한다.
-#    PZ 업데이트/무결성 검사로 파일이 원본으로 덮이면 "풀림"으로 표시해 재실행을 안내.
-#  - 레코드 필드만 보고 판정하므로 Optimizer 에 항목이 추가돼도 런처 수정은 필요 없다:
-#      files           {상대경로: sha256}   → 파일 해시 대조
-#      xmx_mb          int                  → ProjectZomboid64.json 의 -Xmx 대조
-#                                             (PZ OP 가 힙을 관리 중이면 = json 에 -Dpzopt.heap= 표식이 있으면 건너뜀)
-#      graalvm_version str + vmargs list    → jre64/release 의 GRAALVM_VERSION + json 인자 대조
-#      vmargs          list (단독)          → json 인자 대조 (AlwaysPreTouch 등, PZ OP 가 힙 관리 중이면 건너뜀)
-# ═══════════════════════════════════════════════════════════════════════════════
-OPT_BACKUP_DIRNAME = "puppet_opt_backup"
-OPT_STATE_FILE = "pongdu_opt_state.json"
-OPTIMIZER_URL = "https://github.com/Project-PongDu/PZ-Optimizer/releases/latest"
-PZ_APPID = "108600"
-
-
-def _steam_roots():
-    """Steam 루트 후보들: 레지스트리(HKCU 우선) → 드라이브 스캔. 중복 제거."""
-    roots = []
-    if os.name == "nt":
-        try:
-            import winreg
-            for hive, key, val in (
-                (winreg.HKEY_CURRENT_USER,  r"Software\Valve\Steam",              "SteamPath"),
-                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam",  "InstallPath"),
-                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam",              "InstallPath"),
-            ):
-                try:
-                    with winreg.OpenKey(hive, key) as k:
-                        v, _ = winreg.QueryValueEx(k, val)
-                    p = Path(str(v))
-                    if p.exists():
-                        roots.append(p)
-                except OSError:
-                    pass
-        except ImportError:
-            pass
-    for drive in ("C:", "D:", "E:", "F:", "G:", "H:"):
-        for sub in ("Steam", "SteamLibrary",
-                    "Program Files (x86)\\Steam", "Program Files\\Steam"):
-            p = Path(drive + "\\") / sub
-            if p.exists():
-                roots.append(p)
-    seen, out = set(), []
-    for r in roots:
-        key = str(r).lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(r)
-    return out
-
-
-_VDF_PATH_RE = re.compile(r'"path"\s+"((?:[^"\\]|\\.)*)"')
-
-def _libraries_from(steam_root: Path):
-    """steamapps/libraryfolders.vdf 파싱 → 이 Steam이 아는 모든 라이브러리 폴더."""
-    libs = [steam_root]
-    vdf = steam_root / "steamapps" / "libraryfolders.vdf"
-    try:
-        raw = vdf.read_text(encoding="utf-8", errors="replace")
-        for m in _VDF_PATH_RE.finditer(raw):
-            libs.append(Path(m.group(1).replace("\\\\", "\\")))
-    except OSError:
-        pass
-    return libs
-
-
-def find_pz_dir():
-    """PZ 설치 폴더 탐색. appmanifest_108600.acf가 있는 라이브러리 우선(별도 SteamLibrary 지원),
-       없으면 폴더 존재만으로 폴백. 못 찾으면 None."""
-    roots = _steam_roots()
-    for root in roots:
-        for lib in _libraries_from(root):
-            steamapps = lib / "steamapps"
-            if (steamapps / f"appmanifest_{PZ_APPID}.acf").exists():
-                g = steamapps / "common" / "ProjectZomboid"
-                if g.exists():
-                    return g
-    for root in roots:
-        g = root / "steamapps" / "common" / "ProjectZomboid"
-        if g.exists():
-            return g
-    return None
-
-
-def pz_game_dir():
-    """실제로 쓸 PZ 설치 폴더. 설정에 수동 지정(pz_dir)이 있으면 그걸 우선한다.
-       (Zomboid 유저폴더와 달리 여기는 '게임이 설치된' 폴더 — ProjectZomboid64.json 이 있는 곳)"""
-    override = load_config().get("pz_dir", "")
-    if override:
-        p = Path(override)
-        if p.exists():
-            return p
-    return find_pz_dir()
-
-
-def is_pz_dir(p) -> bool:
-    """최소 조건: ProjectZomboid64.json 이 있어야 우리가 아는 PZ 설치 폴더."""
-    try:
-        return p is not None and (Path(p) / "ProjectZomboid64.json").exists()
-    except OSError:
-        return False
-
-
-def _optimizer_cfg_dir():
-    """PZ Optimizer 가 마지막으로 다룬 설치 폴더 (%APPDATA%\\PZ-Optimizer\\config.json). 없으면 None."""
-    base = os.environ.get("APPDATA") or str(Path.home())
-    try:
-        d = json.loads((Path(base) / "PZ-Optimizer" / "config.json").read_text(encoding="utf-8"))
-        p = Path(d.get("pz_dir", "")) if isinstance(d, dict) and d.get("pz_dir") else None
-    except Exception:
-        return None
-    return p if p is not None and is_pz_dir(p) else None
-
-
-def opt_status_dir():
-    """상태를 볼 설치 폴더: Optimizer 가 마지막으로 고른 폴더 → 런처 수동지정(구버전) → 자동 탐색."""
-    return _optimizer_cfg_dir() or pz_game_dir()
-
-
-def _file_sha256(p: Path) -> str:
-    import hashlib
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _read_release(jre_dir: Path) -> dict:
-    out = {}
-    try:
-        for line in (jre_dir / "release").read_text(encoding="utf-8", errors="replace").splitlines():
-            k, sep, v = line.partition("=")
-            if sep:
-                out[k.strip()] = v.strip().strip('"')
-    except OSError:
-        pass
-    return out
-
-
-def _opt_record_ok(game_dir: Path, rec: dict, vmargs: list) -> bool:
-    """상태 기록 한 건이 지금 디스크와 일치하는가."""
-    try:
-        for rel, digest in (rec.get("files") or {}).items():
-            if _file_sha256(game_dir / rel) != digest:
-                return False
-        # PZ OP 게임 내 설정이 힙을 바꾼 경우는 '풀림'이 아니라 의도된 상태다
-        pzopt_heap = any(str(a).startswith("-Dpzopt.heap=") for a in vmargs)
-        if "xmx_mb" in rec and not pzopt_heap and f"-Xmx{int(rec['xmx_mb'])}m" not in vmargs:
-            return False
-        if rec.get("graalvm_version"):
-            if _read_release(game_dir / "jre64").get("GRAALVM_VERSION") != rec["graalvm_version"]:
-                return False
-            if not all(a in vmargs for a in (rec.get("vmargs") or [])):
-                return False
-        elif rec.get("vmargs") and not pzopt_heap:
-            if not all(a in vmargs for a in rec["vmargs"]):
-                return False
-    except Exception:
-        return False
-    return True
-
-
-def pz_opt_status(game_dir):
-    """('none'|'ok'|'broken'|'unknown', 정상 항목 수, 기록된 항목 수)
-       unknown = 백업 폴더는 있는데 상태 기록이 없음 (구버전 런처로 적용한 경우)."""
-    if game_dir is None:
-        return ("none", 0, 0)
-    bdir = Path(game_dir) / OPT_BACKUP_DIRNAME
-    try:
-        data = json.loads((bdir / OPT_STATE_FILE).read_text(encoding="utf-8"))
-        groups = data.get("groups") or {}
-    except FileNotFoundError:
-        return ("unknown" if bdir.is_dir() else "none", 0, 0)
-    except Exception:
-        return ("unknown", 0, 0)
-    if not groups:
-        return ("none", 0, 0)
-    try:
-        cfg = json.loads((Path(game_dir) / "ProjectZomboid64.json").read_text(encoding="utf-8"))
-        vmargs = [str(a) for a in cfg.get("vmArgs", [])]
-    except Exception:
-        vmargs = []
-    ok = sum(1 for rec in groups.values() if isinstance(rec, dict) and _opt_record_ok(Path(game_dir), rec, vmargs))
-    return ("ok" if ok == len(groups) else "broken", ok, len(groups))
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
 #  코어: 수신 워커 (스레드 + asyncio -> Qt 시그널, 플랫폼/게임 중립)
 # ═══════════════════════════════════════════════════════════════════════════════
 class DonationWorker(QObject):
@@ -2083,7 +1890,6 @@ class LauncherWindow(QWidget):
         self._auto_advance = bool(auto_advance)
         self._auto_go_done = False    # 같은 창에서 자동 전환은 최초 1회만
         self.cfg = load_config()       # MainWindow와 같은 config.json 공유
-        self._game_dir = opt_status_dir()  # 최적화 상태를 볼 PZ 설치 폴더 (못 찾으면 None)
         self._build()
         self.setStyleSheet(DARK_QSS)
         # preset 있으면 로그인 완료 상태(체크리스트)부터 시작, 없으면 자동 로그인 시도
@@ -2093,8 +1899,6 @@ class LauncherWindow(QWidget):
             self._enter_check_page()
         else:
             QTimer.singleShot(200, self._start_auto_login)
-        # 최적화는 PZ Optimizer(별도 exe)가 한다. 런처는 상태만 읽어 표시.
-        self._opt_refresh_ui()
 
     # --- 빌드 ---
     def _build(self):
@@ -2132,14 +1936,6 @@ class LauncherWindow(QWidget):
         row.addWidget(self.login_cancel_btn)
         row.addStretch(1)
         v.addSpacing(8); v.addLayout(row); v.addStretch(1)
-        # 게임 최적화 상태 (하단 고정) — 읽기 전용 상태 텍스트 + PZ Optimizer 받기 링크
-        orow = QHBoxLayout(); orow.addStretch(1)
-        self.opt_status = QLabel(""); self.opt_status.setObjectName("hint")
-        orow.addWidget(self.opt_status)
-        self.opt_btn = QPushButton("PZ Optimizer"); self.opt_btn.setObjectName("link")
-        self.opt_btn.clicked.connect(self._open_optimizer_page)
-        orow.addWidget(self.opt_btn); orow.addStretch(1)
-        v.addLayout(orow)
         return w
 
     def _page_invalid(self):
@@ -2217,29 +2013,6 @@ class LauncherWindow(QWidget):
         dot.setStyleSheet(f"color:{'#5dcaa5' if done else '#ef9f27'}; font-size:12px;")
         txt.setText(text)
         txt.setStyleSheet(f"color:{'#e8e8ea' if done else '#9a9ca3'};")
-
-    # --- PZ 최적화 (읽기 전용 상태 표시. 적용/복원은 PZ Optimizer) ---
-    def _opt_refresh_ui(self):
-        """하단 상태 라벨 갱신."""
-        if self._game_dir is None:
-            self.opt_status.setText("게임 최적화 — PZ 설치 폴더를 못 찾음")
-            return
-        state, ok, total = pz_opt_status(self._game_dir)
-        if state == "ok":
-            self.opt_status.setText(f"게임 최적화 적용됨 ({total}개 항목)")
-        elif state == "broken":
-            self.opt_status.setText(f"⚠ 게임 최적화 {total - ok}개 풀림 — PZ Optimizer 를 다시 실행하세요")
-        elif state == "unknown":
-            self.opt_status.setText("게임 최적화 상태 기록 없음 — PZ Optimizer 로 확인하세요")
-        else:
-            self.opt_status.setText("게임 최적화 미적용")
-
-    def _open_optimizer_page(self):
-        import webbrowser
-        webbrowser.open(OPTIMIZER_URL)
-        self._game_dir = opt_status_dir()
-        self._opt_refresh_ui()
-
 
     # --- 흐름 ---
     def _start_auto_login(self):
