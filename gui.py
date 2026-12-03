@@ -73,7 +73,7 @@ from PyQt5.QtWidgets import (
 # 런처(클라이언트)에는 화이트리스트 검사 코드가 존재하지 않는다 — 우회할 표면 자체가 없음.
 
 
-VERSION = "v5.9.3"
+VERSION = "v5.9.4"
 
 # ── 치지직 공식 Open API 애플리케이션 정보 ─────────────────────────────────────
 # 치지직 개발자센터(developers.naver.com/chzzk)에서 앱 등록 후 발급값을 채운다.
@@ -836,6 +836,7 @@ class ZomboidAdapter(GameAdapter):
         "vehicle_drop":					"차량 공중보급",
         "sprinter5":					"뛰좀 소환",
         "random_injury":				"랜덤 부상",
+        "horde_danger":					"호드나이트 위험도",
         "random_teleport":				"랜덤 텔레포트",
         "random_skill_potion":			"스킬 각성제",
         "mutant_spawn":					"특수좀비 소환",
@@ -906,6 +907,7 @@ class ZomboidAdapter(GameAdapter):
         1500:   "food_supply",
         4000:   "instant_heal",
         4500:   "random_injury",
+        6000:   "horde_danger",
         50000:  "fire_support",
         60000:  "missile",
         70000:  "zombie_rain",
