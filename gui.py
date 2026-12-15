@@ -71,7 +71,7 @@ from PyQt5.QtWidgets import (
 # 런처(클라이언트)에는 화이트리스트 검사 코드가 존재하지 않는다 — 우회할 표면 자체가 없음.
 
 
-VERSION = "v5.10.0"
+VERSION = "v5.10.1"
 
 # ── 치지직 공식 Open API 애플리케이션 정보 ─────────────────────────────────────
 # 치지직 개발자센터(developers.naver.com/chzzk)에서 앱 등록 후 발급값을 채운다.
@@ -239,8 +239,12 @@ FORCE_ONLINE = bool(load_config().get("force_online"))
 
 
 # ── Zomboid 폴더 (자동탐지 or 수동지정) ─────────────────────────────────────
-# pz_status.txt / pongdu_tiers.txt / rewards.txt 는 전부 같은 폴더
-# (<Zomboid>/Lua/) 아래에 있다. 예전엔 이 셋을 각자 따로 후보 경로 순회로
+# pz_status.txt / pongdu_tiers.txt / rewards.txt 는 전부 같은 폴더 아래에 있다.
+#   · B41, B42 42.22 이하 : <Zomboid>/Lua/
+#   · B42 42.23 이상      : <Zomboid>/mod_storage/<모드 id 소문자>/
+#     (42.23 부터 getFileWriter 가 모드별 저장 폴더에 쓴다. 읽기는 그 폴더 우선이고
+#      없을 때만 Lua/ 로 폴백한다 — zombie.Lua.ModStorage)
+# 예전엔 이 셋을 각자 따로 후보 경로 순회로
 # 찾았는데, 자동탐지가 틀리면(별도 드라이브 세이브, 특이한 OneDrive 리다이렉트
 # 등) 셋 다 동시에 어긋난다. 이제 폴더 하나만 수동으로 바로잡으면 셋 다
 # 한 번에 해결되도록, 이 폴더 하나에서 상대경로로 파생시킨다.
@@ -261,9 +265,32 @@ def set_zomboid_dir_override(path: Path):
     cfg["zomboid_dir"] = str(path)
     save_config(cfg)
 
+MOD_STORAGE_PREFIX = "t3chzzkdonation"   # 퐁듀 모드 id (B42: t3chzzkDonationB42) 의 소문자 접두사
+
+def pongdu_data_dir() -> Path:
+    """퐁듀 모드가 지금 쓰고 있는 연동 폴더.
+       Lua/ 와 mod_storage/t3chzzkdonation*/ 중 pz_status.txt 가 가장 최근에 갱신된 쪽을 고른다
+       (모드 heartbeat 가 찍히는 곳 = 실행 중인 게임이 읽고 쓰는 곳). 어디에도 없으면 Lua/."""
+    base = get_zomboid_dir()
+    best, best_mtime = base / "Lua", -1.0
+    cands = [best]
+    try:
+        cands += [d for d in (base / "mod_storage").iterdir()
+                  if d.is_dir() and d.name.lower().startswith(MOD_STORAGE_PREFIX)]
+    except OSError:
+        pass   # mod_storage 없음 = 42.22 이하 또는 B41
+    for d in cands:
+        try:
+            m = (d / "pz_status.txt").stat().st_mtime
+        except OSError:
+            continue
+        if m > best_mtime:
+            best, best_mtime = d, m
+    return best
+
 def zomboid_lua_path(filename: str) -> Path:
-    """<Zomboid 폴더>/Lua/<filename> — pz_status.txt / pongdu_tiers.txt / rewards.txt 공용."""
-    return get_zomboid_dir() / "Lua" / filename
+    """<연동 폴더>/<filename> — pz_status.txt / pongdu_tiers.txt / rewards.txt 공용."""
+    return pongdu_data_dir() / filename
 
 
 # ── 리워드 프리셋 (레거시, 미사용) ──────────────────────────────────────────────
@@ -933,6 +960,7 @@ class ZomboidAdapter(GameAdapter):
         line = "%d,%s,%s,%s" % (int(amount), feature_id or "", self._enc(sender), self._enc(message))
         if self.path is None:
             raise RuntimeError("rewards.txt 경로가 설정되지 않음")
+        self.path = self.find_path()   # 연동 폴더는 게임 빌드에 따라 달라지므로 쓸 때마다 다시 고른다
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -982,7 +1010,7 @@ def pz_connected() -> bool:
         return False
 
 
-# ── 서버 리워드 티어 (모드가 Zomboid/Lua/pongdu_tiers.txt 로 게시한 것을 그대로 읽음) ──
+# ── 서버 리워드 티어 (모드가 연동 폴더의 pongdu_tiers.txt 로 게시한 것을 그대로 읽음) ──
 # 매핑을 "계산"하는 게 아니라 모드 샌박(Tier_<featureId>)이 이미 정해준 값을 읽어들이기만
 # 한다. FEATURES(+ 애드온 목록 "addons") 화이트리스트 검증만 방어적으로 거친다 — 판단 로직은 없음.
 
